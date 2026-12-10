@@ -844,6 +844,10 @@ func (app *pbmApp) buildRestoreCmd() *cobra.Command {
 		fmt.Sprintf("Restore to the point-in-time. Set in format %s", datetimeFormat),
 	)
 	restoreCmd.Flags().StringVar(
+		&restoreOptions.pitrReplay, "pitr-replay", "applyops",
+		"PITR replay engine: applyops or native (experimental; full physical backups on PSMDB 8.0 only)",
+	)
+	restoreCmd.Flags().StringVar(
 		&restoreOptions.pitrBase, "base-snapshot", "",
 		"Override setting: Name of older snapshot that PITR will be based on during restore.",
 	)

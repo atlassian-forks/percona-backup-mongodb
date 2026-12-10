@@ -11,23 +11,27 @@ import (
 )
 
 type RestoreMeta struct {
-	Status           defs.Status       `bson:"status" json:"status"`
-	Error            string            `bson:"error,omitempty" json:"error,omitempty"`
-	Name             string            `bson:"name" json:"name"`
-	OPID             string            `bson:"opid" json:"opid"`
-	Backup           string            `bson:"backup" json:"backup"`
-	BcpChain         []string          `bson:"bcp_chain" json:"bcp_chain"` // for incremental
-	Namespaces       []string          `bson:"nss,omitempty" json:"nss,omitempty"`
-	StartPITR        int64             `bson:"start_pitr" json:"start_pitr"`
-	PITR             int64             `bson:"pitr" json:"pitr"`
-	Replsets         []RestoreReplset  `bson:"replsets" json:"replsets"`
-	Hb               bson.Timestamp    `bson:"hb" json:"hb"`
-	StartTS          int64             `bson:"start_ts" json:"start_ts"`
-	LastTransitionTS int64             `bson:"last_transition_ts" json:"last_transition_ts"`
-	Conditions       Conditions        `bson:"conditions" json:"conditions"`
-	Type             defs.BackupType   `bson:"type" json:"type"`
-	Leader           string            `bson:"l,omitempty" json:"l,omitempty"`
-	Stat             *phys.RestoreStat `bson:"stat,omitempty" json:"stat,omitempty"`
+	//nolint:lll // Keep the explicit verification requirement key consistent in stored and displayed metadata.
+	NativeClusterVerificationRequired bool              `bson:"native_cluster_verification_required,omitempty" json:"native_cluster_verification_required,omitempty"`
+	PITRReplay                        string            `bson:"pitr_replay,omitempty" json:"pitr_replay,omitempty"`
+	PITRTarget                        bson.Timestamp    `bson:"pitr_target,omitempty" json:"pitr_target,omitempty"`
+	Status                            defs.Status       `bson:"status" json:"status"`
+	Error                             string            `bson:"error,omitempty" json:"error,omitempty"`
+	Name                              string            `bson:"name" json:"name"`
+	OPID                              string            `bson:"opid" json:"opid"`
+	Backup                            string            `bson:"backup" json:"backup"`
+	BcpChain                          []string          `bson:"bcp_chain" json:"bcp_chain"` // for incremental
+	Namespaces                        []string          `bson:"nss,omitempty" json:"nss,omitempty"`
+	StartPITR                         int64             `bson:"start_pitr" json:"start_pitr"`
+	PITR                              int64             `bson:"pitr" json:"pitr"`
+	Replsets                          []RestoreReplset  `bson:"replsets" json:"replsets"`
+	Hb                                bson.Timestamp    `bson:"hb" json:"hb"`
+	StartTS                           int64             `bson:"start_ts" json:"start_ts"`
+	LastTransitionTS                  int64             `bson:"last_transition_ts" json:"last_transition_ts"`
+	Conditions                        Conditions        `bson:"conditions" json:"conditions"`
+	Type                              defs.BackupType   `bson:"type" json:"type"`
+	Leader                            string            `bson:"l,omitempty" json:"l,omitempty"`
+	Stat                              *phys.RestoreStat `bson:"stat,omitempty" json:"stat,omitempty"`
 }
 
 type RestoreReplset struct {

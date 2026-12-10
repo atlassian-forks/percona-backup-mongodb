@@ -82,9 +82,15 @@ type files struct {
 }
 
 type PhysRestore struct {
-	leadConn connect.Client
-	node     *mongo.Client
-	dbpath   string
+	nativeProcess     *os.Process
+	nativeExited      chan struct{}
+	nativePITR        bool
+	nativeRecoverable bool
+	nativeShardMap    map[string]string
+	nativeTarget      bson.Timestamp
+	leadConn          connect.Client
+	node              *mongo.Client
+	dbpath            string
 	// an ephemeral port to restart mongod on during the restore
 	tmpPort int
 	tmpConf *os.File
@@ -248,6 +254,25 @@ func peekTmpPort(current int) (int, error) {
 //
 //nolint:nonamedreturns
 func (r *PhysRestore) close(noerr bool, progress nodeStatus) (err error) {
+	if r.nativeRecoverable {
+		if noerr {
+			r.rmTmpConf()
+			if r.fallback {
+				if err := r.removeFallback(); err != nil {
+					r.log.Warning("remove native fallback: %v", err)
+				}
+			}
+		} else {
+			r.log.Warning("native recovery state preserved; resume with pbm-agent native-recovery-resume %s",
+				filepath.Join(r.dbpath, nativeStateFile))
+		}
+		if r.stopHB != nil {
+			close(r.stopHB)
+		}
+		r.closeStorages()
+		return nil
+	}
+
 	r.rmTmpConf()
 
 	// if there is no error, clean-up internal restore files
@@ -1202,15 +1227,22 @@ func (r *PhysRestore) Snapshot(
 	pauseHB func(),
 ) (err error) {
 	l.Debug("port: %d", r.tmpPort)
+	if cmd.PITRReplay != "" && cmd.PITRReplay != "applyops" && cmd.PITRReplay != "native" {
+		return errors.New("unknown PITR replay engine")
+	}
+	r.nativePITR = cmd.PITRReplay == "native"
 
 	meta := &RestoreMeta{
-		Type:     defs.PhysicalBackup,
-		OPID:     opid.String(),
-		Name:     cmd.Name,
-		Backup:   cmd.BackupName,
-		StartTS:  time.Now().Unix(),
-		Status:   defs.StatusInit,
-		Replsets: []RestoreReplset{{Name: r.nodeInfo.Me}},
+		NativeClusterVerificationRequired: r.nativePITR && r.nodeInfo.IsSharded(),
+		PITRReplay:                        cmd.PITRReplay,
+		PITRTarget:                        pitr,
+		Type:                              defs.PhysicalBackup,
+		OPID:                              opid.String(),
+		Name:                              cmd.Name,
+		Backup:                            cmd.BackupName,
+		StartTS:                           time.Now().Unix(),
+		Status:                            defs.StatusInit,
+		Replsets:                          []RestoreReplset{{Name: r.nodeInfo.Me}},
 	}
 	if r.nodeInfo.IsClusterLeader() {
 		meta.Leader = r.nodeInfo.Me + "/" + r.rsConf.ID
@@ -1225,18 +1257,32 @@ func (r *PhysRestore) Snapshot(
 		}
 		if err != nil && !errors.Is(err, ErrNoDataForShard) {
 			r.MarkFailed(err)
+			if r.nativeRecoverable && r.nodeInfo.IsClusterLeader() {
+				if metaErr := r.dumpMeta(meta, defs.StatusError, err.Error()); metaErr != nil {
+					r.log.Warning("publish native recovery error metadata: %v", metaErr)
+				}
+			}
 		}
 
-		noerr := err == nil
-		err = r.close(noerr, progress)
-		if err != nil {
-			err = errors.Wrap(err, "snapshot close")
+		closeErr := r.close(err == nil, progress)
+		if closeErr != nil {
+			if err == nil {
+				err = errors.Wrap(closeErr, "snapshot close")
+			} else {
+				r.log.Warning("snapshot close: %v", closeErr)
+			}
 		}
 	}()
 
 	err = r.init(ctx, cmd.Name, opid, l)
 	if err != nil {
 		return errors.Wrap(err, "init")
+	}
+
+	if r.nativePITR {
+		if err := r.validateNativePITR(ctx, cmd, pitr); err != nil {
+			return err
+		}
 	}
 
 	if cmd.NumParallelFiles != nil && *cmd.NumParallelFiles > 0 {
@@ -1251,6 +1297,9 @@ func (r *PhysRestore) Snapshot(
 		err = r.prepareBackup(ctx, cmd.BackupName)
 		if err != nil {
 			return err
+		}
+		if r.nativePITR && r.bcp.Type != defs.PhysicalBackup {
+			return errors.New("native replay supports full physical backups only")
 		}
 		r.restoreTS = r.bcp.LastWriteTS
 	}
@@ -1382,7 +1431,12 @@ func (r *PhysRestore) Snapshot(
 		}
 	}
 
-	if err = r.patchSysData(l, pitr, oplogRanges, &stats); err != nil {
+	if r.nativePITR {
+		err = r.patchNativePITR(ctx, pitr, oplogRanges)
+	} else {
+		err = r.patchSysData(l, pitr, oplogRanges, &stats)
+	}
+	if err != nil {
 		return err
 	}
 	l.Info("restore on node succeed")
@@ -2099,7 +2153,27 @@ func (r *PhysRestore) resetRS() error {
 
 	ctx := context.TODO()
 
-	if r.nodeInfo.IsConfigSrv() {
+	if r.nativePITR && r.nodeInfo.IsSharded() {
+		if err = sealNativeCoordinatorBoundary(ctx, c, r.nativeTarget); err != nil {
+			return err
+		}
+		if err = prepareNativeShardedTopology(ctx, c, r.nativeShardMap); err != nil {
+			return err
+		}
+		if r.nodeInfo.IsConfigSrv() {
+			if err = remapNativeRouting(ctx, c, r.nativeShardMap, r.shards); err != nil {
+				return err
+			}
+			for id, fields := range map[string]bson.M{"balancer": {"stopped": true}, "automerge": {"enabled": false}} {
+				_, err = c.Database("config").Collection("settings").UpdateOne(ctx, bson.M{"_id": id},
+					bson.M{"$set": fields}, options.UpdateOne().SetUpsert(true))
+				if err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if r.nodeInfo.IsConfigSrv() && !r.nativePITR {
 		_, err = c.Database("config").Collection("mongos").DeleteMany(ctx, bson.D{})
 		if err != nil {
 			return errors.Wrap(err, "drop config.mongos")
@@ -2143,7 +2217,7 @@ func (r *PhysRestore) resetRS() error {
 				return errors.Wrap(err, "update router tables")
 			}
 		}
-	} else {
+	} else if !r.nodeInfo.IsConfigSrv() {
 		var currS string
 		for s, uri := range r.shards {
 			rs, _, _ := strings.Cut(uri, "/")
@@ -2224,6 +2298,11 @@ func (r *PhysRestore) resetRS() error {
 		r.cleanUpPBMCollections(ctx, c)
 	}
 
+	if r.nativePITR && r.nodeInfo.IsSharded() {
+		if err := r.writeNativeMarker(ctx, c); err != nil {
+			return err
+		}
+	}
 	return r.shutdown(c)
 }
 
@@ -2463,13 +2542,22 @@ func (r *PhysRestore) startMongo(opts ...string) error {
 	cmd := exec.Command(r.mongod, opts...)
 
 	cmd.Stderr = errBuf
+	cmd.Stdout = errBuf
 	err := cmd.Start()
 	if err != nil {
 		return err
 	}
 
+	if r.nativePITR {
+		r.nativeProcess = cmd.Process
+		r.nativeExited = make(chan struct{})
+	}
+	exited := r.nativeExited
 	// release process resources
 	go func() {
+		if r.nativePITR {
+			defer close(exited)
+		}
 		err := cmd.Wait()
 		if err != nil {
 			slog.Printf("mongod process: %v, %s", err, errBuf)

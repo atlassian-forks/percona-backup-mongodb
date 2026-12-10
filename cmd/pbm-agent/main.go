@@ -7,6 +7,7 @@ import (
 	"os/signal"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/fsnotify/fsnotify"
 	mtLog "github.com/mongodb/mongo-tools/common/log"
@@ -30,12 +31,58 @@ func main() {
 	rootCmd := rootCommand()
 	rootCmd.AddCommand(versionCommand())
 	rootCmd.AddCommand(restoreFinishCommand())
+	rootCmd.AddCommand(&cobra.Command{
+		Use:   "native-recovery-resume <state-file>",
+		Short: "Resume staged native physical PITR recovery on this node",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			logger := log.New(nil, "", "")
+			defer logger.Close()
+			return restore.ResumeNativeRecovery(args[0], logger.NewDefaultEvent())
+		},
+	})
+	rootCmd.AddCommand(nativeRecoveryVerifyCommand())
 	rootCmd.AddCommand(util.CompletionCommand())
 
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Println(err)
 		os.Exit(1)
 	}
+}
+
+func nativeRecoveryVerifyCommand() *cobra.Command {
+	var uri, restoreName string
+	var timeout time.Duration
+	cmd := &cobra.Command{
+		Use:          "native-recovery-verify",
+		Short:        "Wait for distributed recovery on an isolated restored sharded cluster",
+		Args:         cobra.NoArgs,
+		SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if uri == "" || timeout <= 0 {
+				return errors.New("a mongos mongodb-uri and positive timeout are required")
+			}
+			ctx, cancel := context.WithTimeout(cmd.Context(), timeout)
+			defer cancel()
+			if err := restore.VerifyNativeCluster(ctx, uri, restoreName); err != nil {
+				return err
+			}
+			cmd.Println("Native sharded recovery verified: primaries available, " +
+				"transaction recovery drained, majority barriers passed")
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&uri, mongoConnFlag, "", "Restored mongos connection string (or PBM_MONGODB_URI)")
+	cmd.Flags().StringVar(&restoreName, "restore", "", "Expected native restore name")
+	_ = cmd.MarkFlagRequired("restore")
+	cmd.Flags().DurationVar(&timeout, "timeout", 10*time.Minute, "Maximum time to wait for native cluster recovery")
+	cmd.PreRunE = func(_ *cobra.Command, _ []string) error {
+		if uri == "" {
+			uri = os.Getenv("PBM_MONGODB_URI")
+		}
+		return nil
+	}
+	return cmd
 }
 
 func rootCommand() *cobra.Command {

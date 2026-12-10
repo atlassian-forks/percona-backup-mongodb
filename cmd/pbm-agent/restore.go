@@ -137,6 +137,12 @@ func (a *Agent) Restore(ctx context.Context, r *ctrl.RestoreCmd, opid ctrl.OPID,
 		return
 	}
 
+	if r.PITRReplay != "" && r.PITRReplay != "applyops" {
+		if r.PITRReplay != "native" || bcpType != defs.PhysicalBackup || r.OplogTS.IsZero() || r.External {
+			l.Error("native replay requires full physical backup and PITR target")
+			return
+		}
+	}
 	l.Info("recovery started")
 
 	switch bcpType {

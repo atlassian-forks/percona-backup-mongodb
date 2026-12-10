@@ -168,7 +168,8 @@ type RestoreCmd struct {
 	NumInsertionWorkers *int32                   `bson:"numInsertionWorkers,omitempty"`
 	IndexCommitQuorum   config.IndexCommitQuorum `bson:"indexCommitQuorum,omitempty"`
 
-	OplogTS bson.Timestamp `bson:"oplogTS,omitempty"`
+	OplogTS    bson.Timestamp `bson:"oplogTS,omitempty"`
+	PITRReplay string         `bson:"pitrReplay,omitempty"`
 
 	External bool            `bson:"external"`
 	ExtConf  topo.ExternOpts `bson:"extConf"`

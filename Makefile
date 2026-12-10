@@ -30,6 +30,11 @@ default: install-pbm install-agent
 test:
 	MONGODB_VERSION=$(MONGO_TEST_VERSION) e2e-tests/run-all
 
+# Optional isolated nine-member native physical PITR correctness qualification.
+.PHONY: test-native-pitr-qualification
+test-native-pitr-qualification:
+	e2e-tests/run-native-pitr-qualification
+
 build: build-pbm build-agent build-stest
 build-all: build build-entrypoint completion
 build-k8s: build-all

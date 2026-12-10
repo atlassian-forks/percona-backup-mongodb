@@ -41,6 +41,7 @@ type restoreOpts struct {
 	bcp             string
 	pitr            string
 	pitrBase        string
+	pitrReplay      string
 	wait            bool
 	waitTime        time.Duration
 	extern          bool
@@ -66,6 +67,7 @@ type restoreRet struct {
 	Name     string `json:"name,omitempty"`
 	Snapshot string `json:"snapshot,omitempty"`
 	PITR     string `json:"point-in-time,omitempty"`
+	native   bool
 	done     bool
 	physical bool
 	err      string
@@ -81,6 +83,10 @@ func (r restoreRet) String() string {
 		m := fmt.Sprintf("\nRestore finished! Check pbm describe-restore %s", r.Name)
 		if r.physical {
 			m += " -c </path/to/pbm.conf.yaml>\nRestart the cluster and pbm-agents, and run `pbm config --force-resync`"
+		}
+		if r.native {
+			m += "\nFor a sharded cluster, keep application traffic stopped and run " +
+				"`pbm-agent native-recovery-verify --restore " + r.Name + " --mongodb-uri <mongos-uri>` after startup"
 		}
 		return m
 	case r.err != "":
@@ -126,6 +132,10 @@ func runRestore(
 	node string,
 	outf outFormat,
 ) (fmt.Stringer, error) {
+	if err := validatePITRReplayOption(o); err != nil {
+		return nil, err
+	}
+
 	numParallelColls, err := parseCLINumParallelOption(o.numParallelColls)
 	if err != nil {
 		return nil, errors.Wrap(err, "parse --num-parallel-collections option")
@@ -251,6 +261,7 @@ func runRestore(
 		return restoreRet{
 			Name:     m.Name,
 			done:     true,
+			native:   o.pitrReplay == "native",
 			physical: m.Type == defs.PhysicalBackup || m.Type == defs.IncrementalBackup,
 		}, nil
 	}
@@ -311,7 +322,12 @@ func waitRestore(
 	tk := time.NewTicker(time.Second * 1)
 	defer tk.Stop()
 
-	for range tk.C {
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tk.C:
+		}
 		fmt.Print(".")
 		rmeta, err := getMeta(ctx, conn, m.Name)
 		if errors.Is(err, errors.ErrNotFound) {
@@ -324,7 +340,7 @@ func waitRestore(
 		switch rmeta.Status {
 		case status, defs.StatusDone, defs.StatusPartlyDone:
 			if status != defs.StatusCopyReady { // do not wait in case of external middle phase
-				wait, err := waitCleanup(stg, m, tskew)
+				wait, err := waitCleanup(stg, rmeta, tskew)
 				if err != nil {
 					return err
 				}
@@ -334,7 +350,7 @@ func waitRestore(
 			}
 			return nil
 		case defs.StatusError:
-			wait, err := waitCleanup(stg, m, tskew)
+			wait, err := waitCleanup(stg, rmeta, tskew)
 			if err != nil {
 				return err
 			}
@@ -348,12 +364,14 @@ func waitRestore(
 			return err
 		}
 	}
-
-	return nil
 }
 
 // waitCleanup checks if a cleanup is in progress to wait if necessary.
 func waitCleanup(stg storage.Storage, m *restore.RestoreMeta, tskew int64) (bool, error) {
+	// Native recovery retains staged data and does not run the legacy cleanup worker.
+	if m.PITRReplay == "native" {
+		return false, nil
+	}
 	if m.Type == defs.PhysicalBackup || m.Type == defs.IncrementalBackup {
 		// apply cleanup waiting logic only for physical/inc backups
 		alive, err := restore.IsCleanupHbAlive(m.Name, stg, tskew)
@@ -392,6 +410,9 @@ func checkBackup(
 	nsFrom string,
 	nsTo string,
 ) (string, defs.BackupType, error) {
+	if err := validatePITRReplayOption(o); err != nil {
+		return "", "", err
+	}
 	if o.extern && o.bcp == "" {
 		return "", defs.ExternalBackup, nil
 	}
@@ -422,6 +443,9 @@ func checkBackup(
 	}
 	if err != nil {
 		return "", "", errors.Wrap(err, "get backup data")
+	}
+	if err := validatePITRReplayBackup(o.pitrReplay, bcp.Type); err != nil {
+		return "", "", err
 	}
 	if len(nss) != 0 && bcp.Type != defs.LogicalBackup {
 		return "", "", errors.New("--ns flag is only allowed for logical restore")
@@ -493,6 +517,7 @@ func doRestore(
 		Restore: &ctrl.RestoreCmd{
 			Name:                name,
 			BackupName:          bcp,
+			PITRReplay:          o.pitrReplay,
 			NumParallelColls:    numParallelColls,
 			NumParallelFiles:    numParallelFiles,
 			NumInsertionWorkers: numInsertionWorkers,
@@ -720,21 +745,26 @@ type descrRestoreOpts struct {
 }
 
 type describeRestoreResult struct {
-	Name               string           `json:"name" yaml:"name"`
-	OPID               string           `json:"opid" yaml:"opid"`
-	Backup             string           `json:"backup" yaml:"backup"`
-	Type               defs.BackupType  `json:"type" yaml:"type"`
-	Status             defs.Status      `json:"status" yaml:"status"`
-	Error              *string          `json:"error,omitempty" yaml:"error,omitempty"`
-	Namespaces         []string         `json:"namespaces,omitempty" yaml:"namespaces,omitempty"`
-	StartTS            *int64           `json:"start_ts,omitempty" yaml:"-"`
-	StartTime          *string          `json:"start,omitempty" yaml:"start,omitempty"`
-	FinishTime         *string          `json:"finish,omitempty" yaml:"finish,omitempty"`
-	PITR               *int64           `json:"ts_to_restore,omitempty" yaml:"-"`
-	PITRTime           *string          `json:"time_to_restore,omitempty" yaml:"time_to_restore,omitempty"`
-	LastTransitionTS   int64            `json:"last_transition_ts" yaml:"-"`
-	LastTransitionTime string           `json:"last_transition_time" yaml:"last_transition_time"`
-	Replsets           []RestoreReplset `json:"replsets" yaml:"replsets"`
+	PITRReplay string          `json:"pitr_replay,omitempty" yaml:"pitr_replay,omitempty"`
+	PITRTarget *bson.Timestamp `json:"pitr_target,omitempty" yaml:"pitr_target,omitempty"`
+	//nolint:lll // Keep the explicit verification requirement key consistent in stored and displayed metadata.
+	NativeClusterVerificationRequired bool             `json:"native_cluster_verification_required,omitempty" yaml:"native_cluster_verification_required,omitempty"`
+	NextAction                        string           `json:"next_action,omitempty" yaml:"next_action,omitempty"`
+	Name                              string           `json:"name" yaml:"name"`
+	OPID                              string           `json:"opid" yaml:"opid"`
+	Backup                            string           `json:"backup" yaml:"backup"`
+	Type                              defs.BackupType  `json:"type" yaml:"type"`
+	Status                            defs.Status      `json:"status" yaml:"status"`
+	Error                             *string          `json:"error,omitempty" yaml:"error,omitempty"`
+	Namespaces                        []string         `json:"namespaces,omitempty" yaml:"namespaces,omitempty"`
+	StartTS                           *int64           `json:"start_ts,omitempty" yaml:"-"`
+	StartTime                         *string          `json:"start,omitempty" yaml:"start,omitempty"`
+	FinishTime                        *string          `json:"finish,omitempty" yaml:"finish,omitempty"`
+	PITR                              *int64           `json:"ts_to_restore,omitempty" yaml:"-"`
+	PITRTime                          *string          `json:"time_to_restore,omitempty" yaml:"time_to_restore,omitempty"`
+	LastTransitionTS                  int64            `json:"last_transition_ts" yaml:"-"`
+	LastTransitionTime                string           `json:"last_transition_time" yaml:"last_transition_time"`
+	Replsets                          []RestoreReplset `json:"replsets" yaml:"replsets"`
 }
 
 type RestoreReplset struct {
@@ -798,6 +828,16 @@ func describeRestore(
 		return nil, errors.New("undefined restore meta")
 	}
 
+	res.PITRReplay = meta.PITRReplay
+	if !meta.PITRTarget.IsZero() {
+		res.PITRTarget = &meta.PITRTarget
+	}
+	res.NativeClusterVerificationRequired = meta.NativeClusterVerificationRequired
+	if res.NativeClusterVerificationRequired {
+		res.NextAction = "After local recovery, start the isolated cluster and run " +
+			"pbm-agent native-recovery-verify --restore " + meta.Name +
+			" --mongodb-uri <mongos-uri> before application traffic"
+	}
 	res.Name = meta.Name
 	res.Backup = meta.Backup
 	res.Type = meta.Type
@@ -937,4 +977,27 @@ func parseCLIIndexCommitQuorumOption(value string) (config.IndexCommitQuorum, er
 	}
 
 	return q, nil
+}
+
+// validatePITRReplayOption checks replay options before accessing the deployment.
+func validatePITRReplayOption(o *restoreOpts) error {
+	switch o.pitrReplay {
+	case "", "applyops":
+		return nil
+	case "native":
+		if o.pitr == "" || o.extern {
+			return errors.New("--pitr-replay=native requires --time and a full physical backup; " +
+				"external restore is not supported")
+		}
+		return nil
+	default:
+		return errors.New("--pitr-replay must be applyops or native")
+	}
+}
+
+func validatePITRReplayBackup(engine string, typ defs.BackupType) error {
+	if engine == "native" && typ != defs.PhysicalBackup {
+		return errors.New("--pitr-replay=native supports only full physical backups")
+	}
+	return nil
 }

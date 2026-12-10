@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+test_root=$(cd "$(dirname "$0")/.." && pwd)
+runner="$test_root/dev/native-pitr/qualification/run.py"
+python_bin=${PYTHON:-python3}
+
+if [ "$#" -gt 0 ]; then
+    exec "$python_bin" "$runner" "$@"
+fi
+
+output_root=${OUT:-$(mktemp -d "${TMPDIR:-/tmp}/pbm-native-qualification.XXXXXX")}
+mkdir -p "$output_root"
+printf 'Qualification artifacts: %s\n' "$output_root"
+for test_case in baseline recovery-crash; do
+    OUT="$output_root/$test_case" "$python_bin" "$runner" --case "$test_case"
+done

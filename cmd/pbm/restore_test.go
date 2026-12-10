@@ -1,13 +1,23 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/percona/percona-backup-mongodb/pbm/config"
+	"github.com/percona/percona-backup-mongodb/pbm/ctrl"
+	"github.com/percona/percona-backup-mongodb/pbm/defs"
+	"github.com/percona/percona-backup-mongodb/pbm/log"
+	"github.com/percona/percona-backup-mongodb/pbm/restore"
+	"github.com/percona/percona-backup-mongodb/pbm/storage/fs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func TestCloningValidation(t *testing.T) {
@@ -174,4 +184,98 @@ func TestParseCLIIndexCommitQuorumOption(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+func TestPITRReplayValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		opts    restoreOpts
+		wantErr string
+	}{
+		{name: "legacy default", opts: restoreOpts{}},
+		{name: "explicit legacy", opts: restoreOpts{pitrReplay: "applyops"}},
+		{name: "native PITR", opts: restoreOpts{pitrReplay: "native", pitr: "2026-11-30T10:00:00"}},
+		{name: "unknown engine", opts: restoreOpts{pitrReplay: "typo"}, wantErr: "must be applyops or native"},
+		{name: "native snapshot", opts: restoreOpts{pitrReplay: "native", bcp: "backup"}, wantErr: "requires --time"},
+		{name: "native external", opts: restoreOpts{pitrReplay: "native", pitr: "2026-11-30T10:00:00", extern: true}, wantErr: "external restore is not supported"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validatePITRReplayOption(&tc.opts)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestPITRReplayBackupValidation(t *testing.T) {
+	for _, typ := range []defs.BackupType{defs.PhysicalBackup, defs.LogicalBackup, defs.IncrementalBackup, defs.ExternalBackup} {
+		t.Run(string(typ), func(t *testing.T) {
+			require.NoError(t, validatePITRReplayBackup("", typ))
+			require.NoError(t, validatePITRReplayBackup("applyops", typ))
+			err := validatePITRReplayBackup("native", typ)
+			if typ == defs.PhysicalBackup {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "only full physical backups")
+			}
+		})
+	}
+}
+
+func TestPITRReplayFlag(t *testing.T) {
+	cmd := (&pbmApp{}).buildRestoreCmd()
+	engine, err := cmd.Flags().GetString("pitr-replay")
+	require.NoError(t, err)
+	require.Equal(t, "applyops", engine)
+	require.NoError(t, cmd.ParseFlags([]string{"--time=2026-11-30T10:00:00", "--pitr-replay=native"}))
+	engine, err = cmd.Flags().GetString("pitr-replay")
+	require.NoError(t, err)
+	require.Equal(t, "native", engine)
+}
+
+func TestPITRReplayCommandEncoding(t *testing.T) {
+	for _, engine := range []string{"", "applyops", "native"} {
+		t.Run(engine, func(t *testing.T) {
+			data, err := bson.Marshal(ctrl.RestoreCmd{PITRReplay: engine})
+			require.NoError(t, err)
+			var cmd ctrl.RestoreCmd
+			require.NoError(t, bson.Unmarshal(data, &cmd))
+			require.Equal(t, engine, cmd.PITRReplay)
+			_, err = bson.Raw(data).LookupErr("pitrReplay")
+			if engine == "" {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestWaitPhysicalRestoreHonorsCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := waitRestore(ctx, nil, nil, nil, &restore.RestoreMeta{Type: defs.PhysicalBackup}, defs.StatusDone, 0)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestWaitNativePhysicalRestoreWithoutLegacyCleanupWorker(t *testing.T) {
+	stg, err := fs.New(&fs.Config{Path: t.TempDir()})
+	require.NoError(t, err)
+	name := "native-ready"
+	meta := restore.RestoreMeta{Name: name, Type: defs.PhysicalBackup, PITRReplay: "native", Status: defs.StatusDone}
+	data, err := json.Marshal(meta)
+	require.NoError(t, err)
+	require.NoError(t, stg.Save(defs.PhysRestoresDir+"/"+name+".json", strings.NewReader(string(data))))
+	require.NoError(t, stg.Save(defs.PhysRestoresDir+"/"+name+"/cluster.done", strings.NewReader("100")))
+	legacyWait, err := waitCleanup(stg, &restore.RestoreMeta{Name: name, Type: defs.PhysicalBackup}, 0)
+	require.NoError(t, err)
+	require.True(t, legacyWait, "legacy physical restore must still await its cleanup worker")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	// Initial CLI metadata has no replay engine; use the completed storage metadata.
+	err = waitRestore(ctx, nil, stg, log.DiscardEvent, &restore.RestoreMeta{Name: name, Type: defs.PhysicalBackup}, defs.StatusDone, 0)
+	require.NoError(t, err, "native completion must not wait forever for a cleanup heartbeat it never creates")
 }
