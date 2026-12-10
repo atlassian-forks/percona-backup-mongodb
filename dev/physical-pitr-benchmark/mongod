@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Record process lifetime. The next phase starts only after PBM waits for shutdown.
+phase=standalone
+for arg in "$@"; do
+    case "$arg" in
+        allowDocumentsGreaterThanMaxUserSize=true) phase=native_stage ;;
+        recoverFromOplogAsStandalone=true) phase=snapshot_recovery ;;
+        startupRecoveryForRestore=true) phase=native_recovery ;;
+        skipShardingConfigurationChecks=true) phase=reset ;;
+    esac
+done
+date +"$phase start %s%3N" >> "$PBM_BENCHMARK_DIR/phases.log"
+exec /usr/bin/mongod --wiredTigerCacheSizeGB 1 "$@"

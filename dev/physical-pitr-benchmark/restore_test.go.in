@@ -1,0 +1,100 @@
+package restore
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/v2/bson"
+
+	"github.com/percona/percona-backup-mongodb/pbm/backup"
+	"github.com/percona/percona-backup-mongodb/pbm/compress"
+	"github.com/percona/percona-backup-mongodb/pbm/defs"
+	"github.com/percona/percona-backup-mongodb/pbm/log"
+	"github.com/percona/percona-backup-mongodb/pbm/oplog"
+	"github.com/percona/percona-backup-mongodb/pbm/restore/phys"
+	"github.com/percona/percona-backup-mongodb/pbm/storage/fs"
+	"github.com/percona/percona-backup-mongodb/pbm/topo"
+)
+
+type benchmarkFixture struct {
+	Anchor      bson.Timestamp
+	Target      bson.Timestamp
+	Collections int
+	Entries     int
+}
+
+func TestPhysicalPITRBenchmark(t *testing.T) {
+	root := os.Getenv("PBM_BENCHMARK_DIR")
+	require.NotEmpty(t, root)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Minute)
+	defer cancel()
+	var fixture benchmarkFixture
+	b, err := os.ReadFile(filepath.Join(root, "fixture.json"))
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(b, &fixture))
+	dbpath := filepath.Join(root, "restore")
+	r := &PhysRestore{
+		dbpath: dbpath, tmpPort: 27017, mongod: filepath.Join(root, "..", "bin", "mongod"),
+		restoreTS: fixture.Anchor, name: "physical-pitr-benchmark", log: log.DiscardEvent,
+		bcp:      &backup.BackupMeta{Type: defs.PhysicalBackup, LastWriteTS: fixture.Anchor},
+		nodeInfo: &topo.NodeInfo{SetName: "rs", Me: "127.0.0.1:27017"},
+		rsConf: &topo.RSConfig{ID: "rs", Version: 1, Members: []topo.RSMember{{
+			ID: 0, Host: "127.0.0.1:27017", BuildIndexes: true, Priority: 1, Votes: 1,
+		}}},
+	}
+	require.NoError(t, r.setTmpConf(nil))
+	defer r.rmTmpConf()
+	stg, err := fs.New(&fs.Config{Path: root})
+	require.NoError(t, err)
+	ranges := []oplogRange{{storage: stg, chunks: []oplog.OplogChunk{{
+		FName: "history.bson", StartTS: fixture.Anchor, EndTS: fixture.Target,
+		Compression: compress.CompressionTypeNone,
+	}}}}
+
+	start := time.Now()
+	err = runBenchmarkPatch(ctx, r, fixture.Target, ranges)
+	elapsed := time.Since(start)
+	require.NoError(t, err)
+
+	// Verify outside the timed region.
+	require.NoError(t, r.startMongo("--dbpath", dbpath))
+	c, err := tryConn(r.tmpPort, filepath.Join(dbpath, internalMongodLog))
+	require.NoError(t, err)
+	defer c.Disconnect(ctx)
+	defer func() { require.NoError(t, r.shutdown(c)) }()
+	cur, err := c.Database("bench").ListCollectionNames(ctx, bson.D{})
+	require.NoError(t, err)
+	require.Len(t, cur, fixture.Collections)
+	for _, name := range cur {
+		count, err := c.Database("bench").Collection(name).CountDocuments(ctx, bson.D{})
+		require.NoError(t, err)
+		index, err := strconv.Atoi(strings.TrimPrefix(name, "items"))
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, index, 0)
+		require.Less(t, index, fixture.Collections)
+		expected := fixture.Entries/fixture.Collections + 1 // Include the snapshot document.
+		if index < fixture.Entries%fixture.Collections {
+			expected++
+		}
+		require.EqualValues(t, expected, count, name)
+	}
+	t.Logf("verified_patch_ms=%.3f", float64(elapsed)/float64(time.Millisecond))
+}
+
+func runCustomBenchmarkPatch(r *PhysRestore, target bson.Timestamp, ranges []oplogRange) error {
+	var stat phys.RestoreShardStat
+	return r.patchSysData(r.log, target, ranges, &stat)
+}
+
+// Called by the custom benchmark overlay around OplogRestore.Apply.
+func logBenchmarkApply(elapsed time.Duration) {
+	fmt.Printf("custom_apply_ms=%.3f\n", float64(elapsed)/float64(time.Millisecond))
+}
