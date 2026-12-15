@@ -8,6 +8,7 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parents[1]
 REVISIONS = {
     "base": "b03b438b7d7cf464e765c957f80a596ac5b311ff",
     "patch": "ae911bbc52db48bad95f88bb4693fb9797c443b4",
@@ -56,7 +57,7 @@ def build(directory):
         with tempfile.TemporaryDirectory(dir=directory) as tmp:
             checkout = Path(tmp)
             with tempfile.TemporaryFile() as archive:
-                subprocess.run(["git", "archive", revision], cwd=HERE.parents[1], stdout=archive, check=True)
+                subprocess.run(["git", "archive", revision], cwd=REPO_ROOT, stdout=archive, check=True)
                 archive.seek(0)
                 subprocess.run(["tar", "-xf", "-"], stdin=archive, cwd=checkout, check=True)
             source = (checkout / "pbm/resync/rsync.go").read_text()
