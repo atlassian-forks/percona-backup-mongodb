@@ -1,0 +1,85 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"runtime"
+	"runtime/metrics"
+	"strconv"
+	"time"
+
+	"github.com/percona/percona-backup-mongodb/pbm/defs"
+	"github.com/percona/percona-backup-mongodb/pbm/storage"
+	OPLOG_IMPORT
+)
+
+type fixture struct {
+	storage.Storage
+	names []string
+	fallback bool
+	stats int
+}
+
+func (s *fixture) List(prefix, suffix string) ([]storage.FileInfo, error) {
+	files := make([]storage.FileInfo, len(s.names))
+	for i, name := range s.names {
+		files[i] = storage.FileInfo{Name: name, Size: 1048576 FALLBACK_FIELD}
+	}
+	return files, nil
+}
+
+func (s *fixture) FileStat(name string) (storage.FileInfo, error) {
+	s.stats++
+	return storage.FileInfo{Name: name, Size: 1048576}, nil
+}
+
+RESYNC_HELPERS
+
+func main() {
+	n, err := strconv.Atoi(os.Args[1])
+	if err != nil {
+		panic(err)
+	}
+	raw := &fixture{names: make([]string, n), fallback: os.Args[2] == "fallback"}
+	for i := range raw.names {
+		t := time.Unix(1735689600+int64(i/10)*300, 0).UTC()
+		raw.names[i] = fmt.Sprintf("ROOT_PREFIXrs%02d/%s/%s-1.%s-1.oplog.s2",
+			i%10, t.Format("20060102"), t.Format("20060102150405"), t.Add(5*time.Minute).Format("20060102150405"))
+	}
+	stg := storage.NewSplitMergeMW(raw, 1)
+	ready, stop, done := make(chan struct{}), make(chan struct{}), make(chan uint64)
+	go func() {
+		samples := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
+		tick := time.NewTicker(time.Millisecond)
+		defer tick.Stop()
+		var peak uint64
+		close(ready)
+		for {
+			select {
+			case <-tick.C:
+				metrics.Read(samples)
+				peak = max(peak, samples[0].Value.Uint64())
+			case <-stop:
+				done <- peak
+				return
+			}
+		}
+	}()
+	<-ready
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+
+	MEASURED_CODE
+
+	runtime.ReadMemStats(&after)
+	close(stop)
+	peak := max(<-done, after.HeapAlloc)
+	if len(chunks) != EXPECTED_COUNT {
+		panic(len(chunks))
+	}
+	fmt.Println(n, os.Args[2], peak-before.HeapAlloc, after.TotalAlloc-before.TotalAlloc, raw.stats)
+	runtime.KeepAlive(chunks)
+	runtime.KeepAlive(raw)
+	KEEP_VIEW
+}
